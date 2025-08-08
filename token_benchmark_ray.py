@@ -26,6 +26,30 @@ from tqdm import tqdm
 
 from transformers import LlamaTokenizerFast
 
+def send_test_prompt(model, test_prompt, test_output_len, path=None):
+    """Start profiling on the VLLM server."""
+    clients = construct_clients(llm_api="openai", num_clients=1)
+    req_launcher = RequestsLauncher(clients)
+
+    profile_config = RequestConfig(
+        model=model,
+        prompt=test_prompt,
+        sampling_params={"max_tokens": test_output_len},
+        llm_api="openai",
+        # HACK: Override the API URL for profiling
+        metadata={"path": path}
+    )
+
+    req_launcher.launch_requests(profile_config)
+    outs = req_launcher.get_next_ready(block=True)
+
+    success = False
+    for out in outs:
+        _, _, success = out
+        break
+
+    return success
+
 def get_token_throughput_latencies(
     model: str,
     mean_input_tokens: int,
@@ -37,6 +61,7 @@ def get_token_throughput_latencies(
     max_num_completed_requests: int = 500,
     test_timeout_s=90,
     llm_api="openai",
+    profile=False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Get the token throughput and latencies for the given model.
 
@@ -64,7 +89,7 @@ def get_token_throughput_latencies(
         "hf-internal-testing/llama-tokenizer"
     )
     get_token_length = lambda text: len(tokenizer.encode(text))
-    
+
     if not additional_sampling_params:
         additional_sampling_params = {}
 
@@ -86,6 +111,15 @@ def get_token_throughput_latencies(
             expect_output_tokens=num_output_tokens,
             tokenizer=tokenizer
         ))
+
+    if profile:
+        print("Starting profiler...")
+        success = send_test_prompt(model, prompts[00], num_output_tokens_list[0], path="start_profile")
+        if success:
+            print("Profiler started")
+        else:
+            raise RuntimeError("Starting profiler failed")
+
     start_time = time.monotonic()
     pbar = tqdm(total=max_num_completed_requests)
 
@@ -163,7 +197,15 @@ def get_token_throughput_latencies(
                 request_metrics[common_metrics.REQ_OUTPUT_THROUGHPUT] = num_output_tokens / request_metrics[common_metrics.E2E_LAT]
                 completed_requests.extend(request_metrics)
 
-    print(f"\Results for token benchmark for {model} queried with the {llm_api} api.\n")
+    if profile:
+        print("Stopping profiler...")
+        success = send_test_prompt(model, prompts[00], num_output_tokens_list[0], path="stop_profile")
+        if success:
+            print("Profiler stopped")
+        else:
+            raise RuntimeError("Stopping profiler failed")
+
+    print(f"Results for token benchmark for {model} queried with the {llm_api} api.\n")
     ret = metrics_summary(completed_requests, start_time, end_time)
 
     metadata = {
@@ -177,7 +219,7 @@ def get_token_throughput_latencies(
     }
 
     metadata["results"] = ret
-        
+
     return metadata, completed_requests
 
 
@@ -216,7 +258,7 @@ def metrics_summary(
 
     df = pd.DataFrame(metrics)
     df_without_errored_req = df[df[common_metrics.ERROR_CODE].isna()]
-    
+
     for key in [
         common_metrics.INTER_TOKEN_LAT,
         common_metrics.TTFT,
@@ -275,7 +317,7 @@ def metrics_summary(
 
     ret[common_metrics.NUM_COMPLETED_REQUESTS] = num_completed_requests
     ret[common_metrics.COMPLETED_REQUESTS_PER_MIN] = num_completed_requests_per_min
-    
+
     return ret
 
 
@@ -292,6 +334,7 @@ def run_token_benchmark(
     additional_sampling_params: str,
     results_dir: str,
     user_metadata: Dict[str, Any],
+    profile: bool,
 ):
     """
     Args:
@@ -327,6 +370,7 @@ def run_token_benchmark(
         stddev_output_tokens=stddev_output_tokens,
         num_concurrent_requests=num_concurrent_requests,
         additional_sampling_params=json.loads(additional_sampling_params),
+        profile=profile,
     )
 
     if results_dir:
@@ -463,6 +507,8 @@ args.add_argument(
     ),
 )
 
+args.add_argument("--profile", action="store_true", help="Enable profiling", default=False)
+
 if __name__ == "__main__":
     env_vars = dict(os.environ)
     ray.init(runtime_env={"env_vars": env_vars})
@@ -488,4 +534,5 @@ if __name__ == "__main__":
         additional_sampling_params=args.additional_sampling_params,
         results_dir=args.results_dir,
         user_metadata=user_metadata,
+        profile=args.profile,
     )

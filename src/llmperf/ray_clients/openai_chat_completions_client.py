@@ -58,7 +58,9 @@ class OpenAIChatCompletionsClient(LLMClient):
             raise ValueError("No host provided.")
         if not address.endswith("/"):
             address = address + "/"
-        address += "chat/completions"
+        # HACK: Allow setting the path so we can start and stop profiling
+        path = (request_config.metadata or {}).get("path", "v1/chat/completions")
+        address += path
         try:
             with requests.post(
                 address,
@@ -87,7 +89,7 @@ class OpenAIChatCompletionsClient(LLMClient):
                         error_msg = data["error"]["message"]
                         error_response_code = data["error"]["code"]
                         raise RuntimeError(data["error"]["message"])
-                        
+
                     delta = data["choices"][0]["delta"]
                     if delta.get("content", None):
                         if not ttft:
